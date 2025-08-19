@@ -1,0 +1,912 @@
+---
+title: "Data cleaning"
+editor: visual
+author: Freddie Heather
+date: "`r format(Sys.time(), '%d %B, %Y')`"
+---
+
+```{r setup}
+#| include = FALSE
+
+library(knitr, quietly = TRUE)
+
+knitr::opts_chunk$set(
+  error = FALSE,
+  warning = FALSE, 
+  message = FALSE
+)
+
+# Folders for outputing analyses (create if not already existing)
+create_dir <- \(str) if(!dir.exists(str)) dir.create(str) 
+
+create_dir("data/cleaned")
+create_dir("output")
+create_dir("output/figs")
+create_dir("output/data")
+create_dir("output/data/manual_checking")
+create_dir("output/figs/error_checking")
+create_dir("output/figs/error_checking/bodysize")
+create_dir("output/figs/error_checking/geography") 
+create_dir("output/figs/error_checking/bodysize/ssd")
+create_dir("output/figs/error_checking/bodysize/rosners_outliers")
+create_dir("output/figs/error_checking/bodysize/lmax_outliers")
+
+```
+
+# Set-up
+
+### Required packages
+
+```{r packages}
+
+pkgs <- c(
+"tidyverse",
+ "arrow",
+    "lubridate",
+    "scales",
+    "ggExtra", 
+    "cowplot",
+    "rvest",
+    "magick",
+    "ozmaps",
+    "EnvStats",
+    "CoordinateCleaner"
+)
+new_pkgs <- pkgs[!(pkgs %in% installed.packages()[, "Package"])]
+if (length(new_pkgs)) install.packages(new_pkgs)
+purrr::walk(pkgs, ~ library(.x, character.only = TRUE))
+rm(pkgs, new_pkgs)
+
+library(tidyverse)
+library(arrow)
+library(lubridate)
+library(scales)
+library(ggExtra, include.only = "ggMarginal")
+library(cowplot)
+library(rvest)
+library(magick)
+library(EnvStats, include.only = "rosnerTest")
+library(ozmaps)
+library(CoordinateCleaner, include.only = "cc_outl")
+
+```
+
+# Raw data import
+
+## About the data
+
+The raw data comes from the Reef Life survey, published on AODN. I downloaded only Method 1 data:
+
+-   fish only (non-cryptic species)
+
+-   50m transect line
+
+-   2x blocks, each side of the transect, each block 5m wide
+
+-   total = 50x10 = 500$m^2$ area
+
+I saved this file locally and it is named `ep_m1_ALL.csv`.
+
+First I got the observational level data, the minimum required columns were:
+
+| survey_id | species_name | size_class |
+|-----------|--------------|------------|
+| survey_A  | species_A    | 2.5        |
+| survey_A  | species_A    | 2.5        |
+| survey_A  | species_B    | 7.5        |
+
+Each row corresponds to a single fish individual.
+
+## Reading in the raw data
+
+```{r rawdat-obs-cleaning}
+
+# Observation level data (survey_id, species_name, size)
+if(!file.exists("data/cleaned/obs_data_m1_aus.parquet")){
+  read_csv("data/raw/ep_m1_ALL.csv", 
+           show_col_types = FALSE) %>% 
+    filter(country == "Australia") %>% 
+    filter(method == 1) %>% 
+    filter(size_class > 0) %>% 
+    mutate(species_name = str_remove(species_name, "/fucicola hybrid")) |>
+    group_by(
+      survey_id, 
+      species_name,
+      size_class
+    ) %>% 
+    summarise(total = sum(total),
+              .groups = "drop") %>% 
+    uncount(weights = total) %>% 
+    filter(str_detect(species_name, "[A-Z]{1}[a-z]+\\s[a-z]+$")) %>% 
+    filter(!str_detect(species_name, "\\.")) %>% 
+    write_parquet("data/cleaned/obs_data_m1_aus.parquet")
+}
+
+dat_obs <- 
+  "data/cleaned/obs_data_m1_aus.parquet" |> 
+  read_parquet()
+
+
+# Creating the LMAX from RLS and Fishes of Australia data
+if(!file.exists("data/cleaned/lmax_table.parquet")){
+  read_csv("data/raw/ep_observable_items.csv", 
+           show_col_types = FALSE) |> 
+  filter(observable_item_name %in% dat_obs$species_name) |> 
+  select(species_name = observable_item_name, 
+         max_length) |> 
+  # LMAX values from Fishes of Australia website
+  mutate(max_length = case_when(
+    species_name == "Latropiscis purpurissatus" ~ 60, 
+    species_name == "Lovettia sealii" ~  8,
+    species_name == "Seriolella punctata" ~ 70,
+    species_name == "Diagramma pictum" ~ 90, 
+    species_name == "Oxycheilinus digramma" ~ 30,
+    species_name == "Pseudolabrus rubicundus" ~ 25,
+    species_name == "Pomacentrus magniseptus" ~ 11,
+    species_name == "Bathytoshia brevicaudata" ~ 430,
+    species_name == "Kyphosus gladius" ~ 52, 
+    species_name == "Ostorhinchus norfolcensis" ~ 15,
+    species_name == "Pseudogoniistius nigripes" ~ 41,
+    species_name == "Chromis kennensis" ~ 16,
+    TRUE ~ max_length
+  )) |> 
+  drop_na() |> 
+  write_parquet("data/cleaned/lmax_table.parquet")
+}
+
+lmax_table <-
+  "data/cleaned/lmax_table.parquet" |> 
+  read_parquet() |> 
+  mutate(max_length = round(max_length, digits = 1))
+
+
+```
+
+```{r rawdat-obs-viewing}
+
+dat_obs |> 
+  head()
+
+```
+
+## Creating ID tables
+
+I need a table to link the `survey_id` to the other location information, such as the site name, the latitude and longitude of the site, the date of the survey and the depth of the survey. `dat_surv` will contain all of the survey-level data.
+
+```{r rawdat-surv-cleaning}
+
+# survey-level data (survey_id, site_code, lat, lon etc.)
+if(!file.exists("data/cleaned/survey_list_m1_aus.parquet")){
+  read_csv("data/raw/ep_m1_ALL.csv", 
+           show_col_types = FALSE) %>% 
+    filter(country == "Australia") %>% 
+    select(
+      survey_id,
+      site_code,
+      ecoregion, 
+      latitude, 
+      longitude, 
+      depth, 
+      survey_date
+    ) %>% 
+    distinct() %>%
+    mutate(survey_year = year(survey_date) |> as.integer()) |> 
+    write_parquet("data/cleaned/survey_list_m1_aus.parquet")
+  
+}
+
+dat_surv <- read_parquet("data/cleaned/survey_list_m1_aus.parquet")
+
+site_info <- 
+  dat_surv |> 
+  select(latitude, 
+         longitude, 
+         ecoregion) |> 
+  distinct()
+
+```
+
+## Raw data summary
+
+Top 6 rows:
+
+```{r rawdat-surv-viewing}
+
+dat_surv |> 
+  head()
+
+```
+
+Numbers:
+
+```{r}
+
+dat_surv |> pull(site_code) |> unique() |> length() |> paste("sites")
+dat_surv |> pull(ecoregion) |> unique() |> length() |> paste("ecoregions")
+dat_obs |> pull(species_name) |> unique() |> length() |> paste("species")
+
+```
+
+# Raw data visualisation
+
+These are the functions used to create the plots.
+
+```{r data-vis-functions}
+
+add_density_margin <- function(ggplot_obj) {
+  ggExtra::ggMarginal(ggplot_obj, "density", margins = "y", linewidth = 2)
+}
+
+
+plot_spp_timeseries <- function(spp_name){
+  
+  size_byyear <-
+    dat_full |> 
+    filter(species_name == spp_name) 
+  
+  meansize_byyear <-
+    size_byyear |> 
+    summarise(mean_size = mean(size_class), 
+              .by = c(survey_year))
+  
+  n_indiv <- 
+    nrow(size_byyear) |> 
+    as.numeric() |> 
+    round(1) |> 
+    format(nsmall = 0, 
+           big.mark = ",")
+  
+  size_byyear |> 
+    count(species_name, survey_year, size_class) |> 
+    ggplot() +
+    aes(
+      x = survey_year, 
+      y = size_class
+    ) +
+    geom_point(aes(size = n), 
+               colour = "grey90") +
+    geom_point(aes(y = mean_size), data = meansize_byyear) +
+    geom_line(aes(y = mean_size), data = meansize_byyear) +
+    labs(
+      x = "Year", 
+      y = "Mean size", 
+      title = paste0(spp_name, " (n = ", n_indiv, ")"),
+      size = "# individuals"
+    ) +
+    scale_y_continuous(labels = label_number(suffix = "cm", accuracy = 1)) +
+    theme_cowplot() +
+    theme(plot.title = element_text(hjust = 0.5),
+          legend.position = c(0.005,1), 
+          legend.justification = c(0,1))
+}
+
+plot_spp_timeseries_withmargin <- function(spp_name){
+  plot_spp_timeseries(spp_name) |> 
+  add_density_margin()
+}
+
+```
+
+## Species body size distributions (SSDs)
+
+We'll start by randomly selecting 20 species. Let's plot the data for the species across all of time.
+
+```{r}
+
+set.seed(1)
+random_selection_spp <- 
+  dat_obs |> 
+  select(species_name, size_class) |> 
+  distinct() |> 
+  add_count(species_name) |> 
+  pull(species_name) |> 
+  unique() |> 
+  sample(20)
+
+dat_obs |> 
+  filter(species_name %in% random_selection_spp) |> 
+  count(species_name, size_class) |> 
+  ggplot() +
+  aes(
+    x = size_class,
+    y = n
+  ) + 
+  geom_point() +
+  geom_line() +
+  facet_wrap(~species_name, scales = "free")
+
+```
+
+It's clear that some species are not worth including, for example Bothus pantherinus has a count of 2, and is observed only in one size class (20cm). We therefore should have some lower bounds of data requirements.
+
+# Raw data filtering
+
+Firstly, the species should cover at least three body size classes, otherwise distribution fitting will be quite difficult.
+
+```{r}
+
+# 1273 species with at least 3 body size classes
+dat_spp_filter_sizeclasses <- 
+  dat_obs |> 
+  select(species_name, size_class) |> 
+  distinct() |> 
+  count(species_name) |> 
+  filter(n >= 3) |>  
+  pull(species_name)
+
+# removing species that have less than 3 body size classes
+dat_obs_f1 <- 
+  dat_obs |> 
+  filter(species_name %in% dat_spp_filter_sizeclasses)
+
+```
+
+It's also worth having a minimum number of total observations for a species. Let's have a look at the density distribution of total abundances for each.
+
+```{r}
+
+dat_obs_f1 |> 
+  count(species_name) |> 
+  ggplot() +
+  aes(
+    x = n 
+  ) + 
+  geom_density() +
+  labs(x = "Species total observations",
+       y = "Probability density", 
+       caption = "Dotted vertical line at 200 individuals within a species") +
+  scale_x_continuous(trans = "log10", label = label_number()) +
+  geom_vline(xintercept = 200, lty = 2)
+
+```
+
+There is a peak in total species abundance at around 200 individuals, which seems like a reasonable cut-off to use.
+
+```{r}
+
+# 775 species with 200 or more observations
+dat_spp_filter_totaln <- 
+  dat_obs_f1 |> 
+  count(species_name) |> 
+  filter(n >= 200) |> 
+  pull(species_name)
+
+# removing species that have less than 200 total observations
+dat_obs_f2 <- 
+  dat_obs_f1 |> 
+  filter(species_name %in% dat_spp_filter_totaln)
+
+```
+
+We now have a subset (n = 775 species) of the total dataset (n = 1646 species).
+
+# Error checking
+
+In such a large dataset, there are bound to be errors in body size estimates or species identification.
+
+## Errors in body size
+
+### Visualising errors in body size
+
+One way to do this, would be to look at the univariate body size distribution of each species and identify potential outliers.
+
+```{r}
+
+# Number of surveys each species is observed at
+spp_nsurvs <- 
+  dat_obs_f2 |> 
+  select(species_name,
+         survey_id) |> 
+  distinct() |> 
+  count(
+    species_name,
+    name = "nsurvs_total"
+  )
+
+# Number of surveys each size class of each species is observed at
+spp_size_nsurvs <- 
+  dat_obs_f2 |> 
+  distinct() |> 
+  count(
+    species_name,
+    size_class,
+    name = "nsurvs"
+  ) |> 
+  left_join(lmax_table, 
+            by = join_by(species_name)) |> 
+  left_join(spp_nsurvs, 
+            by = join_by(species_name)) |> 
+  mutate(freq = nsurvs/nsurvs_total) |> 
+  select(-nsurvs_total)
+
+plot_ssd <- function(spp_name, 
+                     save_plot = TRUE, 
+                     plot_caption = NULL, 
+                     highlight_outliers = FALSE, 
+                     outlier_data = NULL, 
+                     filename = NULL){
+  
+    spp_lmax <- 
+      lmax_table  |> 
+      filter(species_name == spp_name) |> 
+      pull(max_length) 
+    
+    p <- 
+      spp_size_nsurvs |> 
+      filter(species_name == spp_name) |> 
+      ggplot() +
+      aes(
+        x = size_class, 
+        y = nsurvs
+      ) +
+      geom_point() +
+      geom_line() +
+      {if(highlight_outliers){
+        geom_point(data = 
+                   outlier_data |> 
+                   filter(species_name == spp_name), 
+                 pch = 21,
+                 stroke = 2,
+                 size = 4,
+                 colour = "red") 
+      }} + 
+      geomtextpath::geom_textvline(xintercept = spp_lmax, 
+                                   lty = 2, 
+                                   label = paste(spp_lmax, "cm")) + 
+      scale_x_continuous(label = label_number(suffix = "cm")) +
+      labs(title = spp_name, 
+        x = "Body size class",
+           y = "Number of surveys", 
+           caption = plot_caption) +
+      theme_cowplot() 
+    
+    if(save_plot){
+    ggsave(filename = filename,
+      plot = p,
+       height = 8, 
+      width = 16, 
+      units = "cm")
+    } else {
+      p
+    }
+   
+}
+
+for(i in unique(spp_size_nsurvs$species_name)){
+  
+  file_name <- 
+    file.path(
+      "output",
+      "figs",
+      "error_checking",
+      "bodysize",
+      "ssd",
+      i
+    ) |> 
+     paste0(".png")
+
+  if(!file.exists(file_name)){
+    plot_ssd(i, 
+             plot_caption = "Vertical dotted line represents the LMAX for the species", 
+             filename = file_name)
+  }
+}
+
+```
+
+In some cases it is obvious that there are some outliers (see Halichoeres biocellatus).
+
+```{r}
+
+"output/figs/error_checking/bodysize/ssd/Halichoeres biocellatus.png" |> 
+  include_graphics()
+
+```
+
+### Detection of errors in body size
+
+I will first use the Rosner's test for detecting species-level outliers in body size. I used the Rosner's test on the log(body size) instead of body size as this better accounts for the normality assumption of the Rosner's test.
+
+```{r rosners-functions}
+
+detect_outliers <- function(size_vec, logvals = TRUE){
+  
+    if(logvals){
+      vec <- log(size_vec)
+    } else {
+      vec <- size_vec
+    }
+  
+  # rosnerTest doesn't like more than 10 potential outliers
+  nn <- ifelse(length(unique(vec)) > 10, 10, length(unique(vec)))
+  
+  if(length(unique(vec)) > 3) {
+    out <- 
+      vec |>  
+      EnvStats::rosnerTest(k = nn-2) |> 
+      pluck("all.stats") |> 
+      as_tibble() |> 
+      filter(Outlier) |> 
+      pull(Value)
+    
+    vec %in% out
+  } else {
+    rep(FALSE, length(vec))
+  }
+
+}
+```
+
+We want to only look at body sizes that are greater than the mean body size of the species, i.e. we don't care about outliers on the smaller body size end, as these could quite plausibly be juveniles of the species, therefore difficult to definitively determine to be an outlier.
+
+```{r}
+
+# We only care about upper-bound outliers (> mean size) 
+spp_meansizes <- 
+  dat_obs_f2 |> 
+  group_by(species_name) |> 
+  mutate(spp_meansize = mean(size_class)) |> 
+  select(species_name, 
+         spp_meansize) |> 
+  distinct()
+
+# 109 species that may have oversized estimates
+rosner_outliers <- 
+  dat_obs_f2 |>  
+  mutate(is_outlier = detect_outliers(size_class, 
+                                      logvals = TRUE), 
+         .by = species_name) |> 
+  filter(is_outlier) |> 
+  left_join(spp_meansizes, join_by(species_name)) |> 
+  filter(size_class > spp_meansize) |> 
+  select(species_name, size_class) |> 
+  distinct() |> 
+  left_join(spp_size_nsurvs)
+
+# Only plotting species that have outliers (n = 109)
+dat_obs_f2_hasoutliers <-
+  spp_size_nsurvs |> 
+  filter(species_name %in% rosner_outliers$species_name) 
+
+for(i in unique(dat_obs_f2_hasoutliers$species_name)){
+ 
+  file_name <- 
+    file.path(
+      "output",
+      "figs",
+      "error_checking",
+      "bodysize",
+      "rosners_outliers",
+      i
+    ) |> 
+    paste0(".png")
+  
+  if(!file.exists(file_name)){
+    
+    plot_ssd(spp_name = i, 
+             save_plot = TRUE, 
+             highlight_outliers = TRUE, 
+             outlier_data = rosner_outliers, 
+             filename = file_name
+    )
+  }
+}
+
+```
+
+Of these, there are likely false positives of outliers. Another way to identify the outlier would be to use the LMAX of the species. To be classed as an outlier they have to satisfy all the criteria:
+
+1.  If the body size is greater than the bin above 1.2\*LMAX of the species
+2.  If that size class is observed in less than 5% of surveys of that species
+
+```{r}
+
+rls_bins <-
+  spp_size_nsurvs |> 
+  pull(size_class) |> 
+  unique() |> 
+  c(0) |> 
+  sort()
+
+# (1) Finding the bin above the LMAX value
+# (2) If observed in more than 5 percent of surveys then not outlier
+lmaxbased_outliers <-
+  spp_size_nsurvs |>
+  mutate(size_class_z = scale(size_class) |> as.numeric(), 
+         .by = species_name) |> 
+  left_join(lmax_table) |> 
+  mutate(lmax_next_bin = rls_bins[.bincode(max_length*1.2, rls_bins) + 1]) |> # (1)
+  filter(size_class  > lmax_next_bin) |>
+  filter(freq < 0.05) |> # (2) 
+  distinct() |> 
+  mutate(is_lmax_outlier = TRUE) 
+
+dat_obs_f2_hasoutliers_lmax <-
+  spp_size_nsurvs |> 
+  filter(species_name %in% lmaxbased_outliers$species_name) |> 
+  left_join(lmax_table)  |> 
+  left_join(lmaxbased_outliers)
+  
+for(i in unique(dat_obs_f2_hasoutliers_lmax$species_name)){
+  
+  file_name <- 
+    file.path(
+      "output",
+      "figs",
+      "error_checking",
+      "bodysize",
+      "lmax_outliers",
+      i
+    ) |> 
+    paste0(".png")
+  
+  if(!file.exists(file_name)){
+    
+    plot_ssd(spp_name = i, 
+             save_plot = TRUE, 
+             plot_caption = "Criteria:\n
+             1. Greater than the bin above the LMAX\n 
+             3. frequency on surveys < 5%",
+             highlight_outliers = TRUE, 
+             outlier_data = lmaxbased_outliers, 
+             filename = file_name
+    )
+  }
+  
+}
+
+```
+
+I decided against the use of z-transformation as it was very senstive to extreme values, for example, if a species has a $L_\infty$ of 7cm and TRUE outliers at 12cm and 300cm, the z-transformation would be highly skewed by the 300cm value and potentially give a very low z-score for the 12cm outlier.
+
+Using just the $L_\infty$ and the frequency of occurrence there are 322 species with body size errors.
+
+### Removing body size outliers
+
+```{r}
+
+# Body size outliers to be checked by RLS
+if(!file.exists("output/data/manual_checking/size_errors_tbc.csv")){
+  read_csv("data/raw/ep_m1_ALL.csv") |> 
+    left_join(lmaxbased_outliers) |> 
+    filter(is_lmax_outlier) |> 
+    left_join(lmax_table) |> 
+    write_csv("output/data/manual_checking/size_errors_tbc.csv")
+}
+
+dat_obs_f3 <-
+  dat_obs_f2 |> 
+  left_join(lmaxbased_outliers |> 
+              select(species_name, 
+                     size_class, 
+                     is_lmax_outlier),
+            by = join_by(species_name, size_class)) |> 
+  filter(is.na(is_lmax_outlier)) |> 
+  select(-is_lmax_outlier)
+
+```
+
+## Errors in location
+
+### Detecting geographic outliers
+
+```{r}
+
+# Autmated detection of outliers to be checked manually 
+geog_outliers <- 
+  dat_obs_f3 |>
+  left_join(dat_surv) |>
+  select(latitude, longitude, species_name) |> 
+  distinct() |> 
+  group_by(species_name) |> 
+  mutate(lat_z = scale(latitude) |> as.numeric(),
+         lon_z = scale(longitude) |> as.numeric()) |> 
+  filter(abs(lat_z) > 3 | abs(lon_z) > 3) |> 
+  ungroup()
+
+```
+
+### Visualising geographic distributions
+
+```{r}
+
+plot_dat_allspp <- 
+  dat_obs_f3 |>
+      select(survey_id, species_name) |> 
+      distinct() |> 
+      left_join(dat_surv, by = join_by(survey_id)) |>
+      count(species_name, latitude, longitude, 
+            name = "n_survs")
+
+
+for(i in unique(geog_outliers$species_name)){
+
+  file_name <- paste0("output/figs/error_checking/geography/",
+                      i,
+                      ".png")
+  if(!file.exists(file_name)){
+
+    plot_dat <-
+      plot_dat_allspp |> 
+      filter(species_name == i) 
+    
+    outlier_dat <-
+      geog_outliers |> 
+      filter(species_name == i)
+
+    map_plot <-
+      ozmap_country |> 
+      ggplot() +
+      geom_sf() +
+      coord_sf() +
+      geom_point(
+        aes(
+          x = longitude,
+          y = latitude,
+          size = n_survs
+        ),
+        data = plot_dat
+      ) +
+      geom_point(
+        aes(
+          x = longitude,
+          y = latitude
+        ),
+        size = 2, 
+        pch = 21,
+        col = "red",
+        data = outlier_dat
+      ) +
+      theme_void() +
+      theme(legend.position = c(0.3, 0.5),
+            legend.justification = c(0.5, 0.5),
+            plot.title = element_text(hjust = 0.5))
+
+    n_survs_total <-
+      sum(plot_dat$n_survs) |>
+      as.numeric() |>
+      round(1) |>
+      format(nsmall = 0,
+             big.mark = ",")
+
+    url_vector <-
+      paste0("https://reeflifesurvey.com//species/",
+             i |>
+             tolower() |>
+             str_replace_all(" ", "-")) |>
+      read_html() |>
+      html_elements("img") |>
+      html_attr("src")
+
+    if(sum(url_vector |> str_detect("species_"))){
+      hasimage <- 1
+      myimage <-
+        url_vector[url_vector |> str_detect("species_")][1] |>
+        image_read()
+    } else {
+      hasimage <- 0
+    }
+
+    xrange <- layer_scales(map_plot)$x$range$range
+    yrange <- layer_scales(map_plot)$y$range$range
+
+    p2 <-
+      map_plot +
+      labs(caption = "Geographic species distribution",
+           title = paste0(i, " (# surveys = ", n_survs_total, ")")) +
+      {if(hasimage){
+        annotation_raster(myimage,
+                          xrange[2]-((xrange[2]-xrange[1])*0.2)-(xrange[2]-xrange[1])*.35,
+                          xrange[2]- (xrange[2]-xrange[1])*.35,
+                          yrange[2]-((yrange[2]-yrange[1])*0.2)-(yrange[2]-yrange[1])*.4,
+                          yrange[2] - (yrange[2]-yrange[1])*.4)
+        }
+        }
+    
+    
+    
+    
+    ggsave(filename = file_name,
+           plot = ggExtra::ggMarginal(p2, 
+                                      type = "histogram", 
+                                      fill = "red", 
+                                      col = "transparent"),
+           height = 15,
+           width = 30,
+           units = "cm")
+
+
+  }
+}
+```
+
+### Manual geography checks
+
+```{r}
+
+# Geography outliers to be checked by RLS
+if(!file.exists("output/data/manual_checking/geog_outliers.csv")){
+geog_outliers |> 
+  left_join(site_info) |> 
+  write_csv("output/data/manual_checking/geog_outliers.csv")
+}
+
+# Manually checked by Rick and Graham
+manual_checks <- 
+  read_csv("data/raw/geog_outliers_manuallychecked.csv", 
+           col_select = c("species_name", 
+                          "latitude", 
+                          "longitude", 
+                          "true_outlier"), 
+           show_col_types = FALSE)
+
+# Extra removal (that weren't detected by outlier dectection method)
+manual_checks_more <- 
+  plot_dat_allspp |> 
+   mutate(
+     manual_removal = 
+       case_when(
+         (species_name == "Epinephelus rivulatus" & longitude > 140) ~ TRUE,
+         (species_name == "Macropharyngodon ornatus" & longitude > 140) ~ TRUE, # East
+         (species_name == "Meuschenia australis" & latitude > -37) ~ TRUE, # NSW
+         (species_name == "Orectolobus ornatus" & longitude > 146 & latitude < -37) ~ TRUE,
+         (species_name == "Oxycheilinus orientalis") ~ TRUE, # All
+         (species_name == "Pempheris klunzingeri" & longitude > 140) ~ TRUE, # VIC
+         (species_name == "Pempheris multiradiata" & latitude > -28) ~ TRUE, # North WA
+         (species_name == "Pempheris multiradiata" & longitude > 156) ~ TRUE, # NI
+         (species_name == "Ptereleotris monoptera" & latitude > -28) ~ TRUE,
+         (species_name == "Stegastes obreptus" & longitude < 108) ~ TRUE, # CI
+         (species_name == "Trachurus declivis" & latitude > -37) ~ TRUE, # NSW
+         (species_name == "Trachurus novaezelandiae" & latitude < -39) ~ TRUE, # TAS
+         (species_name == "Trygonoptera testacea" & longitude < 147) ~ TRUE,# VIC
+         (species_name == "Trygonorrhina fasciata" & longitude < 147) ~ TRUE, # SA + VIC
+         (species_name == "Apogon capricornis"  & longitude > 156) ~ TRUE, # LHI
+         (species_name == "Apogon limenus" & latitude < -37) ~ TRUE, # BASSIAN
+         TRUE ~ FALSE
+       )
+   )
+
+geog_outliers_all <- 
+  plot_dat_allspp |> 
+  left_join(manual_checks) |> 
+  left_join(manual_checks_more) |> 
+  filter(true_outlier | manual_removal) |> 
+  select(species_name, 
+         latitude, 
+         longitude) |> 
+  mutate(geog_error = TRUE)
+
+
+# Geography outliers to be checked by RLS
+if(!file.exists("data/raw/geographic_errors_manuallychecked.csv")){
+read_csv("data/raw/ep_m1_ALL.csv", 
+         show_col_types = FALSE) |> 
+  left_join(geog_outliers_all) |> 
+  filter(geog_error) |> 
+  write_csv("data/raw/geographic_errors_manuallychecked.csv")
+}
+
+
+ 
+```
+
+# Clean data output
+
+Now we have removed the errors in body size and errors in geography, we can output the cleaned file.
+
+```{r}
+
+if(!file.exists("data/cleaned/data_obs_cleaned.parquet")){
+  dat_obs_f3 |>
+    left_join(dat_surv, 
+              by = join_by(survey_id)) |> 
+    left_join(geog_outliers_all, 
+              by = join_by(species_name, latitude, longitude)) |> 
+    filter(is.na(geog_error)) |> 
+    select(survey_id, species_name, size_class) |> 
+    write_parquet("data/cleaned/data_obs_cleaned.parquet")
+
+}
+
+
+```
